@@ -10,6 +10,8 @@ from playwright.sync_api import expect
 ROOT = "[data-nuiexp='sal-dialog-allocations']"
 FORM = "[data-nuiexp='Ut-modal'], #add-allocation-form"
 OTHER_KEYS = ("custom8", "custom9", "custom10", "custom11", "custom12")
+SELECTION_ATTEMPTS = 3
+SELECTION_SETTLE_MS = 750
 
 
 def contains_code(text: str, code: str) -> bool:
@@ -168,21 +170,40 @@ class BulkAllocator:
             self._cancel(root)
         return conflicts
 
+    def _select(self, page, indices):
+        """Tick exactly ``indices`` and confirm the selection holds.
+
+        Concur refetches the expense grid after an allocations dialog closes, and
+        a refetch that lands after rows were ticked re-renders them unticked. A
+        single snapshot straight after ticking therefore fails at random, so tick,
+        let the grid settle, read every box again, and retry a bounded number of
+        times. Nothing has been written yet, so failing here is safe.
+        """
+        for _ in range(SELECTION_ATTEMPTS):
+            rows, _ = self._rows(page)
+            for index, row in enumerate(rows):
+                box = row.get_by_role("checkbox")
+                expect(box).to_have_count(1)
+                box.set_checked(index in indices)
+            page.wait_for_timeout(SELECTION_SETTLE_MS)
+            rows, _ = self._rows(page)
+            if all(
+                row.get_by_role("checkbox").is_checked() == (i in indices)
+                for i, row in enumerate(rows)
+            ):
+                return
+        raise ValueError(
+            "Bulk selection did not hold after the expense grid refreshed; "
+            "no changes were made"
+        )
+
     def _write_group(self, page, indices, other):
         left = self.client._session_minutes_left()
         if left is not None and left < 2:
             raise ValueError(
                 "Session is too short for a verified bulk write; reauthenticate and rerun"
             )
-        rows, _ = self._rows(page)
-        for index, row in enumerate(rows):
-            box = row.get_by_role("checkbox")
-            expect(box).to_have_count(1)
-            box.set_checked(index in indices)
-        assert all(
-            row.get_by_role("checkbox").is_checked() == (i in indices)
-            for i, row in enumerate(rows)
-        ), "Bulk selection could not be confirmed"
+        self._select(page, indices)
         page.get_by_role("button", name="Allocate", exact=True).click()
         root = self._root(page)
         if self.client._read_allocations_from_modal(page):
