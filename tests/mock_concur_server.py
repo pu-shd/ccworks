@@ -614,6 +614,27 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         function closeAllocations() {
             document.getElementById('allocations-modal').style.display = 'none';
             document.getElementById('alloc-popup').style.display = 'none';
+            const report = reportsData.find(r => r.name === selectedReportName);
+            if (report && report.mock_options && report.mock_options.refresh_grid_after_allocations) {
+                armGridRefresh(report);
+            }
+        }
+
+        // Live Concur refetches the expense grid after the allocations dialog
+        // closes. When that refetch lands after rows were ticked, the re-render
+        // clears every "Select expense" checkbox. Model it as one re-render that
+        // fires shortly after the first tick following a close.
+        function armGridRefresh(report) {
+            const list = document.getElementById('detail-expenses-list');
+            const onTick = (event) => {
+                if (!event.target.classList.contains('expense-select')) return;
+                // refresh_grid_always keeps clearing selections, so it never holds.
+                if (!report.mock_options.refresh_grid_always) {
+                    list.removeEventListener('change', onTick);
+                }
+                setTimeout(() => showReportDetails(report), 0);
+            };
+            list.addEventListener('change', onTick);
         }
 
         function currentAllocations() {

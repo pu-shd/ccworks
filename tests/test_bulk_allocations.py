@@ -187,6 +187,34 @@ class TestBulkAllocations(unittest.TestCase):
         self.assertEqual([6], result["conflicting_indices"])
         self.assertFalse(self.report().get("allocation_write_count", 0))
 
+    def test_grid_refresh_that_clears_selection_is_reselected_not_fatal(self):
+        # Regression: live Concur re-renders the expense grid after the preflight
+        # closes its last allocations dialog, clearing ticked rows. The write path
+        # took one immediate snapshot and failed with a bare AssertionError.
+        self.seed(options={"refresh_grid_after_allocations": True})
+        result = self.apply(transaction_indices=[0, 2])
+        self.assertTrue(result["success"], result)
+        self.assertEqual(2, result["updated"])
+        txs = self.report()["transactions"]
+        self.assertEqual(
+            [True, False, True, False, False, False],
+            [bool(t.get("allocations")) for t in txs],
+        )
+        self.assertEqual(1, self.report()["allocation_write_count"])
+
+    def test_selection_that_never_holds_fails_clearly_without_writing(self):
+        self.seed(
+            options={
+                "refresh_grid_after_allocations": True,
+                "refresh_grid_always": True,
+            }
+        )
+        result = self.apply(transaction_indices=[0, 2])
+        self.assertFalse(result["success"], result)
+        self.assertEqual(0, result["updated"])
+        self.assertIn("Bulk selection did not hold", result["error"])
+        self.assertFalse(self.report().get("allocation_write_count", 0))
+
     def test_bulk_selection_controls_preserve_row_body_editor_clicks(self):
         self.seed(
             transactions=[
