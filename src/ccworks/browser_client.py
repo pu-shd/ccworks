@@ -1327,6 +1327,26 @@ class ConcurBrowserClient:
                 return expires <= 0 or expires > now
         return False
 
+    def _dashboard_loads(self, context: Any) -> bool:
+        """Open the expense dashboard in a background tab of the login browser.
+
+        Concur sets the JWT partway through the SSO redirects, before the
+        session can load a page on its own. Capturing then produced a session
+        that failed headless verification ("no Concur JWT cookie" or "redirected
+        to login"). Loading the dashboard in the same browser proves it works
+        and lets Concur finish setting its cookies before the capture.
+        """
+        probe = context.new_page()
+        try:
+            probe.goto(f"{self.base_url}/nui/expense", timeout=30000)
+            try:
+                probe.wait_for_load_state("networkidle", timeout=15000)
+            except PlaywrightTimeoutError:
+                pass
+            return self._signed_in(probe, context)
+        finally:
+            probe.close()
+
     def _wait_for_signed_in(
         self,
         page: Any,
@@ -1354,7 +1374,7 @@ class ConcurBrowserClient:
         deadline = clock() + timeout
         try:
             while True:
-                if self._signed_in(page, context):
+                if self._signed_in(page, context) and self._dashboard_loads(context):
                     page.wait_for_timeout(settle * 1000)
                     sys.stderr.write("Concur sign-in detected; saving the session.\n")
                     return True

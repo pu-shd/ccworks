@@ -24,21 +24,33 @@ class FakeBrowser:
     """A page/context pair that steps through (url, cookies) states.
 
     Each page.wait_for_timeout advances one state and the fake clock, which
-    stands in for the user moving through SSO and MFA.
+    stands in for the user moving through SSO and MFA. ``probe_urls`` gives,
+    per state, where a newly opened tab on the expense dashboard ends up;
+    by default it lands on the dashboard itself.
     """
 
-    def __init__(self, states, closes_at=None):
+    def __init__(self, states, closes_at=None, probe_urls=None):
         self.states = states
+        self.probe_urls = probe_urls
         self.step = 0
         self.now = 0.0
         self.closes_at = closes_at
         self.page = MagicMock()
+        self.probe = MagicMock()
         self.context = MagicMock()
-        type(self.page).url = property(
-            lambda _: self.states[min(self.step, len(self.states) - 1)][0]
-        )
+        type(self.page).url = property(lambda _: self._state()[0])
+        type(self.probe).url = property(lambda _: self._probe_url())
         self.page.wait_for_timeout.side_effect = self._advance
         self.context.cookies.side_effect = self._cookies
+        self.context.new_page.return_value = self.probe
+
+    def _state(self):
+        return self.states[min(self.step, len(self.states) - 1)]
+
+    def _probe_url(self):
+        if self.probe_urls is None:
+            return f"{BASE}/nui/expense"
+        return self.probe_urls[min(self.step, len(self.probe_urls) - 1)]
 
     def _advance(self, ms):
         self.now += ms / 1000
@@ -47,7 +59,7 @@ class FakeBrowser:
     def _cookies(self):
         if self.closes_at is not None and self.step >= self.closes_at:
             raise RuntimeError("Target page, context or browser has been closed")
-        return self.states[min(self.step, len(self.states) - 1)][1]
+        return self._state()[1]
 
     def clock(self):
         return self.now
@@ -111,6 +123,21 @@ class TestSignInDetection(unittest.TestCase):
                 )
             )
 
+    def test_waits_until_the_dashboard_loads_with_the_session(self):
+        """A JWT on a Concur page came too early: the captured session was
+        then sent to the login page by the headless verification."""
+        fake = FakeBrowser(
+            [(f"{BASE}/home", [JWT])] * 3,
+            probe_urls=[
+                f"{BASE}/nui/signin",
+                f"{BASE}/nui/signin",
+                f"{BASE}/nui/expense",
+            ],
+        )
+        self.assertTrue(self.wait(fake))
+        self.assertEqual(3, fake.context.new_page.call_count)
+        self.assertEqual(3, fake.probe.close.call_count)
+
     def test_an_expired_jwt_is_not_a_sign_in(self):
         stale = dict(JWT, expires=time.time() - 60)
         fake = FakeBrowser([(f"{BASE}/home", [stale])])
@@ -133,7 +160,8 @@ class TestHeadedLoginWithoutTerminal(unittest.TestCase):
         launch = MagicMock()
         browser = launch.launch.return_value
         browser.new_context.return_value = fake.context
-        fake.context.new_page.return_value = fake.page
+        pages = iter([fake.page])
+        fake.context.new_page.side_effect = lambda: next(pages, fake.probe)
         fake.context.storage_state.return_value = {"cookies": [JWT]}
         client.browser_launch = launch
 
@@ -202,6 +230,30 @@ class TestLoginTimeoutSetting(unittest.TestCase):
             ):
                 with self.assertRaises(ValueError):
                     login_timeout_seconds()
+
+
+class TestHeadlessFailureWording(unittest.TestCase):
+    def test_the_failed_check_is_named_in_fixed_words(self):
+        """The failure used to hide which check failed, so a too-early
+        confirmation looked the same as a network fault."""
+        from ccworks.safari_login import HEADLESS_FAILURE, headless_failure_message
+
+        self.assertEqual(
+            f"{HEADLESS_FAILURE}: Concur redirected to its login page",
+            headless_failure_message(
+                "Session has expired or credentials have been invalidated "
+                "(redirected to login page)."
+            ),
+        )
+        self.assertEqual(
+            f"{HEADLESS_FAILURE}: a browser or network error",
+            headless_failure_message(
+                "Network or browser error while checking status: "
+                "net::ERR at https://x/?token=secret"
+            ),
+        )
+        self.assertNotIn("secret", headless_failure_message("token=secret"))
+        self.assertEqual(HEADLESS_FAILURE, headless_failure_message(None))
 
 
 if __name__ == "__main__":
