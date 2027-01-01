@@ -79,6 +79,38 @@ class TestSignInDetection(unittest.TestCase):
         self.assertTrue(self.wait(fake))
         self.assertEqual(4, fake.step)  # three polls, then the settle pause
 
+    def test_a_regional_concur_host_counts_as_concur(self):
+        """Live Concur lands on us2.concursolutions.com, not the www base URL.
+
+        An exact host match never fired, so the login waited out its timeout
+        on an account that had signed in.
+        """
+        fake = FakeBrowser(
+            [
+                ("https://idp.example.edu/login", []),
+                ("https://us2.concursolutions.com/nui/expense", [JWT]),
+            ]
+        )
+        with redirect_stderr(StringIO()):
+            client = _client()
+            client.base_url = "https://www.concursolutions.com"
+            self.assertTrue(
+                client._wait_for_signed_in(
+                    fake.page, fake.context, 60.0, clock=fake.clock
+                )
+            )
+
+    def test_a_lookalike_host_is_not_concur(self):
+        fake = FakeBrowser([("https://concursolutions.com.example.net/home", [JWT])])
+        with redirect_stderr(StringIO()):
+            client = _client()
+            client.base_url = "https://www.concursolutions.com"
+            self.assertFalse(
+                client._wait_for_signed_in(
+                    fake.page, fake.context, 10.0, clock=fake.clock
+                )
+            )
+
     def test_an_expired_jwt_is_not_a_sign_in(self):
         stale = dict(JWT, expires=time.time() - 60)
         fake = FakeBrowser([(f"{BASE}/home", [stale])])

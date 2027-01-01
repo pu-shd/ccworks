@@ -1292,6 +1292,22 @@ class ConcurBrowserClient:
 
         return True
 
+    def _is_concur_host(self, host: Optional[str]) -> bool:
+        """The base URL's host or a sibling under its parent domain.
+
+        Sign-in starts at www.concursolutions.com but lands on a regional host
+        such as us2.concursolutions.com, so an exact match never fired.
+        """
+        base = (urlsplit(self.base_url).hostname or "").lower()
+        host = (host or "").lower()
+        if not host or not base:
+            return False
+        if host == base:
+            return True
+        labels = base.split(".")
+        parent = ".".join(labels[1:]) if len(labels) > 2 else base
+        return host == parent or host.endswith("." + parent)
+
     def _signed_in(self, page: Any, context: Any) -> bool:
         """True once the browser shows Concur itself with a live Concur JWT.
 
@@ -1300,7 +1316,7 @@ class ConcurBrowserClient:
         Only cookie metadata is read, never values.
         """
         current = urlsplit(page.url)
-        if current.hostname != urlsplit(self.base_url).hostname:
+        if not self._is_concur_host(current.hostname):
             return False
         if "login" in current.path.lower() or "signin" in current.path.lower():
             return False
