@@ -19,6 +19,8 @@ COPY .github/workflows/ci.yml ./.github/workflows/ci.yml
 COPY release/ ./release/
 COPY plugins/ ./plugins/
 COPY .agents/plugins/marketplace.json ./.agents/plugins/marketplace.json
+# test_skill checks the plugin's helper range against this doc.
+COPY docs/desktop-pilot.md ./docs/desktop-pilot.md
 COPY .pi/extensions/concur.ts ./.pi/extensions/concur.ts
 RUN pip install --no-cache-dir -r requirements-dev.lock -e .
 
