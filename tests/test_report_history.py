@@ -183,6 +183,74 @@ class TestProcessedReportGrid(_PageTest):
         self.assertIsNone(self.page.evaluate("window.opened"))
 
 
+def _expense_row(date, etype, vendor, amount, receipt=None):
+    def cell(name, content):
+        attr = f' data-nuiexp="{name}"' if name else ""
+        return (
+            f'<div class="sapcnqr-data-grid-list__cell"{attr} role="cell">'
+            f'<div class="sapcnqr-data-grid-list__cell-content">{content}</div></div>'
+        )
+
+    thumb = (
+        f'<button data-nuiexp="receipt-thumbnail-button-{receipt}" '
+        f'aria-label="View receipt {receipt}" type="button"><img alt=""></button>'
+        if receipt
+        else '<div data-nuiexp="empty-placeholder"></div>'
+    )
+    return (
+        '<div class="sapcnqr-data-grid-list__row" data-testid="data-row" role="row">'
+        + cell("alerts-comments-cell", "")
+        + cell("date-cell", date)
+        + cell("receipts-cell", f"<div>{thumb}</div>")
+        + cell("", "")
+        + cell("expense-type-cell", etype)
+        + cell("vendor-details-cell", vendor)
+        + cell("payment-type-cell", "Departmental Purchasing Card")
+        + cell("approved-cell", amount)
+        + "</div>"
+    )
+
+
+class TestProcessedExpenseRows(_PageTest):
+    def test_fields_and_receipt_come_from_labelled_cells(self):
+        """Processed reports' rows lack the "Select expense" prefix the text
+        parser keys on, so `report show` returned vendor and type "Unknown"."""
+        self.page.set_content(
+            _expense_row(
+                "11/15/2026",
+                "Software (OIT use only)",
+                "VENDOR A",
+                "$210.00",
+                "r-1.pdf",
+            )
+            + _expense_row("11/22/2026", "Software (OIT use only)", "VENDOR B", "$2.99")
+        )
+        rows = self.page.locator("[role=row]")
+        self.assertEqual(
+            {
+                "date": "11/15/2026",
+                "expense_type": "Software (OIT use only)",
+                "vendor": "VENDOR A",
+                "amount": "$210.00",
+                "has_receipt": True,
+                "attached_receipt": "r-1.pdf",
+            },
+            ConcurBrowserClient._read_expense_row_cells(rows.nth(0)),
+        )
+        second = ConcurBrowserClient._read_expense_row_cells(rows.nth(1))
+        self.assertFalse(second["has_receipt"])
+        self.assertEqual("", second["attached_receipt"])
+
+    def test_unlabelled_markup_leaves_the_text_parser_in_charge(self):
+        self.page.set_content('<div role="row">12/01/2026 Lunch $5.00</div>')
+        self.assertEqual(
+            {},
+            ConcurBrowserClient._read_expense_row_cells(
+                self.page.locator("[role=row]")
+            ),
+        )
+
+
 class TestReportViewSelection(_PageTest):
     def test_view_is_matched_exactly_not_by_substring(self):
         """A case-insensitive exact label picks "Last Year" and never "This Year"."""

@@ -3128,6 +3128,15 @@ class ConcurBrowserClient:
                             except Exception:
                                 pass
 
+                        # Labelled grid cells beat parsing the row's run-together
+                        # text. Processed reports have no "Select expense" prefix,
+                        # so the text parser left type and vendor as "Unknown".
+                        cells = self._read_expense_row_cells(row)
+                        date_str = cells.get("date") or date_str
+                        exp_type = cells.get("expense_type") or exp_type
+                        vendor = cells.get("vendor") or vendor
+                        amount = cells.get("amount") or amount
+
                         # Final object construction
                         exp_obj = {
                             "index": idx,
@@ -3140,7 +3149,12 @@ class ConcurBrowserClient:
                             "comment": comment_field if comment_field.lower() not in ["", "unknown", "show comments", "comment", "comments"] else "",
                             "raw_text": text
                         }
-                        
+                        if "has_receipt" in cells:
+                            # Named so a round-tripped capture cannot be mistaken
+                            # by apply-json for a receipt_file to upload.
+                            exp_obj["has_receipt"] = cells["has_receipt"]
+                            exp_obj["attached_receipt"] = cells.get("attached_receipt", "")
+
                         expenses.append(exp_obj)
                     except Exception:
                         continue
@@ -4512,6 +4526,47 @@ class ConcurBrowserClient:
         except Exception:
             pass
         return names
+
+    @staticmethod
+    def _read_expense_row_cells(row: Any) -> Dict[str, Any]:
+        """Fields of an expense row read from its labelled grid cells.
+
+        Concur marks each cell with data-nuiexp (date-cell, expense-type-cell,
+        vendor-details-cell, approved-cell, receipts-cell). Returns only the
+        fields whose cells exist, so the text parser still covers other markup.
+        """
+        try:
+            found = row.evaluate(
+                """row => {
+                    const text = name => {
+                        const cell = row.querySelector(`[data-nuiexp="${name}"]`);
+                        return cell ? cell.textContent.trim() : null;
+                    };
+                    const out = {
+                        date: text('date-cell'),
+                        expense_type: text('expense-type-cell'),
+                        vendor: text('vendor-details-cell'),
+                        amount: text('approved-cell') || text('amount-cell'),
+                    };
+                    const receipts = row.querySelector('[data-nuiexp="receipts-cell"]');
+                    if (receipts) {
+                        const prefix = 'receipt-thumbnail-button-';
+                        const thumb = receipts.querySelector(`[data-nuiexp^="${prefix}"]`);
+                        out.has_receipt = Boolean(thumb);
+                        out.attached_receipt = thumb
+                            ? thumb.getAttribute('data-nuiexp').slice(prefix.length) : '';
+                    }
+                    return out;
+                }"""
+            )
+        except Exception as exc:
+            logger.debug(f"_read_expense_row_cells: {type(exc).__name__}")
+            return {}
+        fields: Dict[str, Any] = {}
+        for key, value in (found or {}).items():
+            if key in ("has_receipt", "attached_receipt") or value:
+                fields[key] = value
+        return fields
 
     def _named_report_cards(self, page, name):
         """Preserve selector priority so a containing list row is not a report card."""
