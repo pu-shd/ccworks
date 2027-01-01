@@ -159,6 +159,11 @@ def run_browser_smoke_test():
         print(f"         Old reports found: {len(old_reports)}")
         assert len(old_reports) == 2, f"Expected 2 historical reports, found {len(old_reports)}"
         assert any("Old Lodging Report 2025" in r["name"] for r in old_reports), "Expected Old Lodging Report 2025"
+        # History views are a grid in live Concur; each row carries its status
+        # and report number, which the old tile-only reader never returned.
+        lodging = next(r for r in old_reports if r["name"] == "Old Lodging Report 2025")
+        assert lodging["status"] == "Extracted for Payment", lodging
+        assert lodging["report_number"] == "REP-100200", lodging
         print("         [PASS] List historical reports verified.")
 
         # ----------------------------------------------------

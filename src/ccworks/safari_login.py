@@ -29,6 +29,29 @@ from ccworks.browser_launch import BrowserUnavailable
 from ccworks.session_state import save_state_atomically
 
 
+HEADLESS_FAILURE = "The candidate session failed headless authentication"
+
+# check_session_validity's reasons, mapped to fixed wording. Only these fixed
+# strings may reach the CLI: a browser error's own text can embed URLs or
+# tokens. Saying which check failed is what tells "confirmed too early" (no
+# JWT, or sent back to login) apart from a network fault.
+_HEADLESS_FAILURE_CAUSES = (
+    ("redirected to login", "Concur redirected to its login page"),
+    ("No live Concur JWT", "no Concur JWT cookie"),
+    ("Concur JWT expired", "the Concur JWT had expired"),
+    ("Network or browser error", "a browser or network error"),
+)
+
+
+def headless_failure_message(reason: Any) -> str:
+    """HEADLESS_FAILURE plus the failed check, in fixed wording only."""
+    text = reason if isinstance(reason, str) else ""
+    for needle, cause in _HEADLESS_FAILURE_CAUSES:
+        if needle in text:
+            return f"{HEADLESS_FAILURE}: {cause}"
+    return HEADLESS_FAILURE
+
+
 class SafariLoginError(RuntimeError):
     """A sanitized Safari startup, protocol, export, or validation failure."""
 
@@ -711,7 +734,7 @@ def run_login(
                     or valid.get("authenticated") is not True
                 ):
                     raise SafariLoginError(
-                        "The candidate session failed headless authentication"
+                        headless_failure_message(valid.get("reason"))
                     )
                 # Each method opens and closes its own fresh browser context.
                 stage = "headless session reuse"
@@ -743,8 +766,12 @@ def run_login(
                 "Safari MCP connection closed or protocol failed",
                 "Safari MCP tool call failed",
                 "Safari MCP request failed",
-                "The candidate session failed headless authentication",
                 "Safari session export exceeded its time limit",
+                HEADLESS_FAILURE,
+                *(
+                    f"{HEADLESS_FAILURE}: {cause}"
+                    for _, cause in _HEADLESS_FAILURE_CAUSES
+                ),
             }
             detail = (
                 str(error)

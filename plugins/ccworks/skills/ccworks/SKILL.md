@@ -53,8 +53,10 @@ Read [commands.md](references/commands.md) for supported commands and payloads.
   Ask only if the available evidence leaves multiple plausible targets.
 - For a developer CLI session, check saved-session validity and use
   `ccworks session login --browser chromium` for recovery. Have the user complete
-  SSO and MFA, then press Enter in the same process once the expense dashboard
-  appears. Safari is experimental and requires an explicit choice.
+  SSO and MFA in the window it opens. From a terminal they press Enter once the
+  expense dashboard appears; with no terminal attached (an agent's shell) the
+  command detects the signed-in dashboard itself, so start it in the background
+  and wait for it to exit. Safari is experimental and requires an explicit choice.
 - Capture the report with `--deep`. Check `extraction.complete` and
   `deep_scan_failures`; withheld or unreadable rows require another read, not
   empty-field writes. Indices are 1-based and positional: refresh the mapping
@@ -75,7 +77,8 @@ payloads in private local storage outside the repository.
 - Apply receipt, type and justification changes before allocations. If the type
   is Undefined, include its full valid option text with the text/receipt update.
   Use the user's exact justification for both Business Purpose and Comment when
-  requested. Do not infer chartstring codes from a previous month's report.
+  requested. Do not infer chartstring codes from a previous month's report
+  unless otherwise directed.
 - Use guarded `report apply-json` payloads for mixed updates. Include current
   index, vendor and amount. Omit untouched keys; empty strings clear text, and
   `allocation: {}` or `null` clears allocations. This command has no dry-run;
@@ -103,7 +106,9 @@ If readback cannot establish the outcome, report it as unknown and stop writes.
 
 Use a new CLI invocation for final deep inspection and allocation readback.
 Verify requested text/type, receipt association and the full intended allocation
-including its percentage and preserved components. Do not treat a closed dialog
+including its percentage and preserved components. `report show` rows report
+`has_receipt` and `attached_receipt` (the attached file name); `txn allocations`
+reports dept-fund-program chartstrings. Do not treat a closed dialog
 or a successful click as persisted state.
 
 ## Submit within the user's approval

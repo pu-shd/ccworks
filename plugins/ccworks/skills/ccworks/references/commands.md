@@ -96,9 +96,14 @@ submission:
 
 ```zsh
 ccworks --output json report submit "Statement Report"
-ccworks --output json report list --historical --view "All Reports"
-ccworks --output json report show "Statement Report" --view "All Reports"
+ccworks --output json report list --historical --view "Last 90 Days"
+ccworks --output json report show "Statement Report" --view "Last 90 Days"
 ```
+
+Views are Concur's own labels: `Active Reports`, `Sent for Payment (90 Days)`,
+`Last 90 Days`, `This Year` and `Last Year`. Any other name fails and the error
+lists the available views. A submitted report can still be under Active Reports
+until it is processed.
 
 Read the actual approval status, including when the submit command reports an
 unknown result. A saved draft or “Not Paid” alone does not prove submission.

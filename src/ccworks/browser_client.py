@@ -63,6 +63,31 @@ def verify_dashboard_session(page: Any, base_url: str) -> None:
         require_authenticated_page()
 
 
+LOGIN_TIMEOUT_ENV = "CCWORKS_LOGIN_TIMEOUT_SECONDS"
+DEFAULT_LOGIN_TIMEOUT_SECONDS = 900
+
+
+def login_timeout_seconds() -> float:
+    """How long `session login` waits for sign-in when no terminal is attached."""
+    raw = os.environ.get(LOGIN_TIMEOUT_ENV)
+    if raw is None or raw.strip() == "":
+        return float(DEFAULT_LOGIN_TIMEOUT_SECONDS)
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{LOGIN_TIMEOUT_ENV} must be a number of seconds, got {raw!r}") from None
+    if not value > 0 or value == float("inf"):
+        raise ValueError(f"{LOGIN_TIMEOUT_ENV} must be a positive number of seconds, got {raw!r}")
+    return value
+
+
+def _stdin_is_interactive() -> bool:
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
 class ConcurBrowserClient:
     """Browser automation client for SAP Concur using Playwright."""
 
@@ -1170,6 +1195,7 @@ class ConcurBrowserClient:
             ".report-tile",
             ".cnqr-report-card",
             ".sapMCard",
+            ".reports-grid__row",
         ]
         combined_str = ", ".join(combined_selectors)
 
@@ -1266,17 +1292,122 @@ class ConcurBrowserClient:
 
         return True
 
+    def _is_concur_host(self, host: Optional[str]) -> bool:
+        """The base URL's host or a sibling under its parent domain.
+
+        Sign-in starts at www.concursolutions.com but lands on a regional host
+        such as us2.concursolutions.com, so an exact match never fired.
+        """
+        base = (urlsplit(self.base_url).hostname or "").lower()
+        host = (host or "").lower()
+        if not host or not base:
+            return False
+        if host == base:
+            return True
+        labels = base.split(".")
+        parent = ".".join(labels[1:]) if len(labels) > 2 else base
+        return host == parent or host.endswith("." + parent)
+
+    def _signed_in(self, page: Any, context: Any) -> bool:
+        """True once the browser shows Concur itself with a live Concur JWT.
+
+        Both halves matter: the SSO and MFA pages are on other hosts, and
+        Concur serves its own pages a moment before the JWT cookie lands.
+        Only cookie metadata is read, never values.
+        """
+        current = urlsplit(page.url)
+        if not self._is_concur_host(current.hostname):
+            return False
+        if "login" in current.path.lower() or "signin" in current.path.lower():
+            return False
+        now = time.time()
+        for cookie in context.cookies():
+            if cookie.get("name") == "JWT" and "concursolutions" in (cookie.get("domain") or ""):
+                expires = cookie.get("expires") or -1
+                return expires <= 0 or expires > now
+        return False
+
+    def _dashboard_loads(self, context: Any) -> bool:
+        """Open the expense dashboard in a background tab of the login browser.
+
+        Concur sets the JWT partway through the SSO redirects, before the
+        session can load a page on its own. Capturing then produced a session
+        that failed headless verification ("no Concur JWT cookie" or "redirected
+        to login"). Loading the dashboard in the same browser proves it works
+        and lets Concur finish setting its cookies before the capture.
+        """
+        probe = context.new_page()
+        try:
+            probe.goto(f"{self.base_url}/nui/expense", timeout=30000)
+            try:
+                probe.wait_for_load_state("networkidle", timeout=15000)
+            except PlaywrightTimeoutError:
+                pass
+            return self._signed_in(probe, context)
+        finally:
+            probe.close()
+
+    def _wait_for_signed_in(
+        self,
+        page: Any,
+        context: Any,
+        timeout: float,
+        poll: float = 2.0,
+        settle: float = 3.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> bool:
+        """Wait, without reading stdin, until the user has signed in.
+
+        `session login` used to require ENTER on stdin. With no terminal
+        attached (an agent's shell, `! ccworks session login` in Claude Code, a
+        CI job) readline() returned EOF at once, so the browser closed before
+        anyone could sign in. Poll the browser instead; returns False on
+        timeout or if the window is closed.
+        """
+        sys.stderr.write(
+            "\nNo terminal is attached, so ccworks will continue by itself once "
+            "the Concur home page has loaded in the browser window.\n"
+            f"Sign in and complete MFA there (waiting up to {timeout / 60:.0f} min; "
+            f"set {LOGIN_TIMEOUT_ENV} to change this).\n"
+        )
+        sys.stderr.flush()
+        deadline = clock() + timeout
+        try:
+            while True:
+                if self._signed_in(page, context) and self._dashboard_loads(context):
+                    page.wait_for_timeout(settle * 1000)
+                    sys.stderr.write("Concur sign-in detected; saving the session.\n")
+                    return True
+                if clock() >= deadline:
+                    sys.stderr.write("Timed out waiting for Concur sign-in.\n")
+                    return False
+                page.wait_for_timeout(poll * 1000)
+        except Exception as exc:
+            logger.debug(f"_wait_for_signed_in stopped: {type(exc).__name__}")
+            sys.stderr.write("The login browser closed before Concur sign-in finished.\n")
+            return False
+
     def run_headed_login(self, confirm: Optional[Callable[[], bool]] = None) -> None:
-        """Capture an isolated candidate session after the user confirms sign-in."""
+        """Capture an isolated candidate session after the user confirms sign-in.
+
+        Without ``confirm``, a terminal user presses ENTER as before; with no
+        terminal, sign-in is detected in the browser instead.
+        """
         from ccworks.safari_login import LoginCancelled, _require_auth_state
 
+        # Validate the timeout before a browser window opens.
+        detect_timeout = None if confirm is not None or _stdin_is_interactive() else login_timeout_seconds()
         with self._driver() as p:
             browser = self.browser_launch.launch(p.chromium, headless=False)
             try:
                 context = browser.new_context(viewport={"width": 1280, "height": 800})
                 page = context.new_page()
                 page.goto(self.base_url, timeout=30000)
-                if not (confirm or self._confirm_terminal_login)():
+                if confirm is None and detect_timeout is not None:
+                    confirmed = self._wait_for_signed_in(page, context, detect_timeout)
+                else:
+                    confirmed = (confirm or self._confirm_terminal_login)()
+                if not confirmed:
                     raise LoginCancelled("Login cancelled")
                 state = context.storage_state()
                 _require_auth_state(state, self.base_url)
@@ -1545,43 +1676,10 @@ class ConcurBrowserClient:
 
                 if filter_view:
                     logger.info(f"Selecting report filter view: {filter_view}...")
-                    view_btn = None
-                    view_selectors = [
-                        lambda p: p.locator("#report-view-select"),
-                        lambda p: p.get_by_role("combobox", name="View", exact=False),
-                        lambda p: p.locator("select[id*='view']"),
-                        lambda p: p.locator(".sapMSelect, [class*='select']").filter(has_text="Reports").first,
-                        lambda p: p.get_by_text("Active Reports", exact=True),
-                        lambda p: p.locator("button:has-text('Active Reports')")
-                    ]
-                    for idx, get_sel in enumerate(view_selectors):
-                        try:
-                            loc = get_sel(page)
-                            if loc.is_visible(timeout=2000):
-                                view_btn = loc
-                                logger.info(f"Found View selector using strategy {idx+1}.")
-                                break
-                        except Exception:
-                            continue
-
-                    if view_btn:
-                        tag_name = view_btn.evaluate("el => el.tagName.toLowerCase()")
-                        if tag_name == "select":
-                            view_btn.select_option(label=filter_view)
-                        else:
-                            view_btn.click()
-                            page.wait_for_timeout(1000)
-                            option = page.get_by_role("option", name=filter_view, exact=False)
-                            if not option.is_visible(timeout=1000):
-                                option = page.locator(f".sapMSelectListItem:has-text('{filter_view}')")
-                            if not option.is_visible(timeout=1000):
-                                option = page.locator(f"text={filter_view}").last
-                            option.click()
-                        
-                        logger.info(f"Successfully selected filter view: {filter_view}")
-                        page.wait_for_timeout(3000)
-                        self._wait_for_dashboard(page)
-                        self._take_screenshot(page, "list_reports_post_filter")
+                    self._select_report_view(page, filter_view)
+                    page.wait_for_timeout(3000)
+                    self._wait_for_dashboard(page)
+                    self._take_screenshot(page, "list_reports_post_filter")
 
                 # Handle empty state
                 if page.locator(".no-reports").filter(has_text="No reports found").is_visible(timeout=2000):
@@ -1598,9 +1696,16 @@ class ConcurBrowserClient:
                         logger.info(f"Found report cards using selector '{selector}'.")
                         break
 
+                if not cards and page.locator(".reports-grid__row").count() > 0:
+                    # Processed-report views (Last 90 Days, This Year, ...)
+                    # render a data grid, not tiles.
+                    reports = self._read_report_grid(page)
+                    logger.info(f"Discovered {len(reports)} report row(s) in the report grid.")
+                    return reports
+
                 if not cards:
                     cards = page.locator(".sapMListUl .sapMLIB")
-                
+
                 count = cards.count()
                 logger.info(f"Discovered {count} report item(s) on page.")
 
@@ -1827,18 +1932,11 @@ class ConcurBrowserClient:
                 self._take_screenshot(page, "update_transaction_start")
 
                 # Locate and open the report
-                card_selectors = [".report-tile", ".report-card", ".sapMCard", ".sapMLIB", ".cnqr-report-card"]
-                card = None
-                for selector in card_selectors:
-                    loc = page.locator(selector).filter(has_text=report_name)
-                    if loc.count() > 0:
-                        card = loc.first
-                        break
-                
+                card = self._find_report_entry(page, report_name)
                 if not card:
                     raise FileNotFoundError(f"Could not find report '{report_name}'.")
 
-                card.click()
+                self._open_report_entry(card)
                 page.wait_for_timeout(3000)
                 self._wait_for_report_view(page)
                 self._take_screenshot(page, "update_transaction_report_opened")
@@ -2772,95 +2870,28 @@ class ConcurBrowserClient:
 
                 if filter_view:
                     logger.info(f"Selecting report filter view: {filter_view}...")
-                    view_btn = None
-                    view_selectors = [
-                        lambda p: p.locator("#report-view-select"),
-                        lambda p: p.get_by_role("combobox", name="View", exact=False),
-                        lambda p: p.locator("select[id*='view']"),
-                        lambda p: p.locator(".sapMSelect, [class*='select']").filter(has_text="Reports").first,
-                        lambda p: p.get_by_text("Active Reports", exact=True),
-                        lambda p: p.locator("button:has-text('Active Reports')")
-                    ]
-                    for idx, get_sel in enumerate(view_selectors):
-                        try:
-                            loc = get_sel(page)
-                            if loc.is_visible(timeout=2000):
-                                view_btn = loc
-                                break
-                        except Exception:
-                            continue
-
-                    if view_btn:
-                        tag_name = view_btn.evaluate("el => el.tagName.toLowerCase()")
-                        if tag_name == "select":
-                            view_btn.select_option(label=filter_view)
-                        else:
-                            view_btn.click()
-                            page.wait_for_timeout(1000)
-                            option = page.get_by_role("option", name=filter_view, exact=False)
-                            if not option.is_visible(timeout=1000):
-                                option = page.locator(f".sapMSelectListItem:has-text('{filter_view}')")
-                            if not option.is_visible(timeout=1000):
-                                option = page.locator(f"text={filter_view}").last
-                            option.click()
-                        page.wait_for_timeout(3000)
-                        self._wait_for_dashboard(page)
-                        self._take_screenshot(page, "get_report_details_post_filter")
+                    self._select_report_view(page, filter_view)
+                    page.wait_for_timeout(3000)
+                    self._wait_for_dashboard(page)
+                    self._take_screenshot(page, "get_report_details_post_filter")
 
                 # Locate the card and click it to navigate into detail view
-                card_selectors = [".report-tile", ".report-card", ".sapMCard", ".sapMLIB", ".cnqr-report-card"]
-                card = None
-                
-                # Strategy 1: Substring match via has_text (case-insensitive)
-                for selector in card_selectors:
-                    loc = page.locator(selector).filter(has_text=name)
-                    if loc.count() > 0:
-                        card = loc.first
-                        logger.info(f"Found report card using selector '{selector}' and has_text.")
-                        break
-                
-                if not card:
-                    # Strategy 2: More flexible whitespace-insensitive match
-                    normalized_name = " ".join(name.split()).lower()
-                    all_cards_loc = page.locator(", ".join(card_selectors))
-                    count = all_cards_loc.count()
-                    for i in range(count):
-                        c = all_cards_loc.nth(i)
-                        card_text = c.text_content() or ""
-                        if normalized_name in " ".join(card_text.split()).lower():
-                            card = c
-                            logger.info(f"Found report card using flexible text matching at index {i}.")
-                            break
-
+                card = self._find_report_entry(page, name)
                 if not card:
                     self._take_screenshot(page, "report_not_found_debug")
-                    # Collect names of what IS visible for better error message
-                    visible_reports = []
-                    try:
-                        all_cards_loc = page.locator(", ".join(card_selectors))
-                        for i in range(all_cards_loc.count()):
-                            txt = all_cards_loc.nth(i).text_content()
-                            if txt:
-                                # Try to find the name specifically
-                                first_line = txt.strip().split('\n')[0].strip()
-                                visible_reports.append(first_line)
-                    except Exception:
-                        pass
-                    
+                    visible_reports = self._visible_report_names(page)
                     err_msg = f"No report named '{name}' found."
                     if visible_reports:
                         err_msg += f" Found these reports on page: {visible_reports}"
                     else:
                         err_msg += " No report cards visible on page."
-                    
                     if filter_view:
                         err_msg += f" (Checked in filter: '{filter_view}')"
                     else:
                         err_msg += " (Checked in default view)"
-                        
                     raise FileNotFoundError(err_msg)
 
-                card.click()
+                self._open_report_entry(card)
                 page.wait_for_timeout(3000)
                 self._wait_for_report_view(page)
                 self._dismiss_modals(page)
@@ -3097,6 +3128,15 @@ class ConcurBrowserClient:
                             except Exception:
                                 pass
 
+                        # Labelled grid cells beat parsing the row's run-together
+                        # text. Processed reports have no "Select expense" prefix,
+                        # so the text parser left type and vendor as "Unknown".
+                        cells = self._read_expense_row_cells(row)
+                        date_str = cells.get("date") or date_str
+                        exp_type = cells.get("expense_type") or exp_type
+                        vendor = cells.get("vendor") or vendor
+                        amount = cells.get("amount") or amount
+
                         # Final object construction
                         exp_obj = {
                             "index": idx,
@@ -3109,7 +3149,12 @@ class ConcurBrowserClient:
                             "comment": comment_field if comment_field.lower() not in ["", "unknown", "show comments", "comment", "comments"] else "",
                             "raw_text": text
                         }
-                        
+                        if "has_receipt" in cells:
+                            # Named so a round-tripped capture cannot be mistaken
+                            # by apply-json for a receipt_file to upload.
+                            exp_obj["has_receipt"] = cells["has_receipt"]
+                            exp_obj["attached_receipt"] = cells.get("attached_receipt", "")
+
                         expenses.append(exp_obj)
                     except Exception:
                         continue
@@ -3434,6 +3479,61 @@ class ConcurBrowserClient:
             except Exception as e:
                 self._take_screenshot(page, "get_report_details_error")
                 raise e
+    @staticmethod
+    def _parse_print_allocations(full_text: str) -> tuple:
+        """Parse the Print/Share report text into (allocations, clean_text)."""
+        allocations = []
+        
+        # Normalize text: replace non-breaking spaces and multi-spaces
+        clean_text = full_text.replace('\u00a0', ' ')
+        
+        # Pattern for an expense row followed by allocations
+        # 1. Find all dates as anchors
+        date_matches = list(re.finditer(r'(\d{2}/\d{2}/\d{4})', clean_text))
+        
+        for idx, match in enumerate(date_matches):
+            start = match.start()
+            end = date_matches[idx+1].start() if idx + 1 < len(date_matches) else len(clean_text)
+            section = clean_text[start:end]
+            
+            # Inside this section, look for "Allocations :"
+            if "Allocations :" in section:
+                date = match.group(1)
+                # Extract amount (e.g., $400.00)
+                amount_match = re.search(r'\$(\d{1,3}(?:,\d{3})*(?:\.\d{2}))', section)
+                amount = amount_match.group(0) if amount_match else "Unknown"
+                
+                # Extract the chartstring: department-fund, plus the program
+                # segment when there is one (25605-A0006, 25604-A0005-FC121).
+                # The print view shows all three; matching only dept-fund
+                # reported 25604-A0005 for an expense on 25604-A0005-FC121.
+                chartstring_match = re.search(r'(\d{5}-[A-Z]\d{4}(?:-[A-Z0-9]{2,6}\b)?)', section)
+                chartstring = chartstring_match.group(1) if chartstring_match else "Unknown"
+                
+                # Guess the expense type (right after the date)
+                type_match = re.search(r'\d{2}/\d{2}/\d{4}\s+([^\$]+?)\s+', section)
+                exp_type = type_match.group(1).strip() if type_match else "Unknown"
+                
+                allocations.append({
+                    # NOT the shared row index. This is derived from the
+                    # position of date matches in the printed report, so
+                    # any date that is not an expense row shifts it -- it
+                    # read one higher than `report show` for every row.
+                    # Named distinctly so it cannot be passed to
+                    # `txn allocate`, which would allocate a different
+                    # expense than the caller was looking at. Correlate on
+                    # date + amount instead.
+                    "section_number": idx + 1,
+                    "index": None,
+                    "date": date,
+                    "type": exp_type,
+                    "amount": amount,
+                    "chartstring": chartstring,
+                    "raw_section": section[:200].strip() + "..." if len(section) > 200 else section.strip()
+                })
+
+        return allocations, clean_text
+
     def get_report_allocations(self, report_name: str, filter_view: Optional[str] = None, headless: bool = True) -> Dict[str, Any]:
         """
         Navigates to report details, opens the '*Princeton Detailed Report CBS' print view,
@@ -3446,76 +3546,21 @@ class ConcurBrowserClient:
                 self._wait_for_dashboard(page)
                 if filter_view:
                     logger.info(f"Selecting report filter view: {filter_view}...")
-                    view_btn = None
-                    view_selectors = [
-                        lambda p: p.locator("#report-view-select"),
-                        lambda p: p.get_by_role("combobox", name="View", exact=False),
-                        lambda p: p.locator("select[id*='view']"),
-                        lambda p: p.locator(".sapMSelect, [class*='select']").filter(has_text="Reports").first,
-                        lambda p: p.get_by_text("Active Reports", exact=True),
-                        lambda p: p.locator("button:has-text('Active Reports')")
-                    ]
-                    for idx, get_sel in enumerate(view_selectors):
-                        try:
-                            loc = get_sel(page)
-                            if loc.is_visible(timeout=2000):
-                                view_btn = loc
-                                break
-                        except Exception:
-                            continue
-
-                    if view_btn:
-                        tag_name = view_btn.evaluate("el => el.tagName.toLowerCase()")
-                        if tag_name == "select":
-                            view_btn.select_option(label=filter_view)
-                        else:
-                            view_btn.click()
-                            page.wait_for_timeout(1000)
-                            option = page.get_by_role("option", name=filter_view, exact=False)
-                            if not option.is_visible(timeout=1000):
-                                option = page.locator(f".sapMSelectListItem:has-text('{filter_view}')")
-                            if not option.is_visible(timeout=1000):
-                                option = page.locator(f"text={filter_view}").last
-                            option.click()
-                        page.wait_for_timeout(3000)
-                        self._wait_for_dashboard(page)
+                    self._select_report_view(page, filter_view)
+                    page.wait_for_timeout(3000)
+                    self._wait_for_dashboard(page)
 
                 # Extra wait for dynamic cards to populate
                 page.wait_for_timeout(5000)
 
                 # 1. Locate and open the report using robust logic
-                card_selectors = [".report-tile", ".report-card", ".sapMCard", ".sapMLIB", ".cnqr-report-card"]
-                card = None
-                
-                # Strategy 1: Substring match via has_text (case-insensitive)
-                for selector in card_selectors:
-                    loc = page.locator(selector).filter(has_text=report_name)
-                    if loc.count() > 0:
-                        card = loc.first
-                        logger.info(f"Found report card using selector '{selector}' and has_text.")
-                        break
-                
-                if not card:
-                    # Strategy 2: More flexible whitespace-insensitive match
-                    normalized_name = " ".join(report_name.split()).lower()
-                    all_cards_loc = page.locator(", ".join(card_selectors))
-                    count = all_cards_loc.count()
-                    logger.debug("Checking %s potential report cards.", count)
-                    for i in range(count):
-                        c = all_cards_loc.nth(i)
-                        card_text = c.text_content() or ""
-                        clean_text = " ".join(card_text.split())
-                        if normalized_name in clean_text.lower():
-                            card = c
-                            logger.info(f"Found report card using flexible text matching at index {i}.")
-                            break
-
+                card = self._find_report_entry(page, report_name)
                 if not card:
                     logger.debug("No matching report card was visible.")
                     self._take_screenshot(page, "allocations_report_not_found")
                     raise FileNotFoundError(f"Could not find report '{report_name}'.")
 
-                card.click()
+                self._open_report_entry(card)
                 page.wait_for_timeout(3000)
                 self._wait_for_report_view(page)
                 self._take_screenshot(page, "allocations_report_opened")
@@ -3615,54 +3660,7 @@ class ConcurBrowserClient:
                     return {"success": False, "error": f"Failed to open detailed report: {str(e)}"}
 
                 # 3. Parse the detailed text
-                import re
-                allocations = []
-                
-                # Normalize text: replace non-breaking spaces and multi-spaces
-                clean_text = full_text.replace('\u00a0', ' ')
-                
-                # Pattern for an expense row followed by allocations
-                # 1. Find all dates as anchors
-                date_matches = list(re.finditer(r'(\d{2}/\d{2}/\d{4})', clean_text))
-                
-                for idx, match in enumerate(date_matches):
-                    start = match.start()
-                    end = date_matches[idx+1].start() if idx + 1 < len(date_matches) else len(clean_text)
-                    section = clean_text[start:end]
-                    
-                    # Inside this section, look for "Allocations :"
-                    if "Allocations :" in section:
-                        date = match.group(1)
-                        # Extract amount (e.g., $400.00)
-                        amount_match = re.search(r'\$(\d{1,3}(?:,\d{3})*(?:\.\d{2}))', section)
-                        amount = amount_match.group(0) if amount_match else "Unknown"
-                        
-                        # Extract chartstring (e.g., 25605-A0006)
-                        # Pattern: 5 digits - 1 letter + 4 digits
-                        chartstring_match = re.search(r'(\d{5}-[A-Z]\d{4})', section)
-                        chartstring = chartstring_match.group(1) if chartstring_match else "Unknown"
-                        
-                        # Guess the expense type (right after the date)
-                        type_match = re.search(r'\d{2}/\d{2}/\d{4}\s+([^\$]+?)\s+', section)
-                        exp_type = type_match.group(1).strip() if type_match else "Unknown"
-                        
-                        allocations.append({
-                            # NOT the shared row index. This is derived from the
-                            # position of date matches in the printed report, so
-                            # any date that is not an expense row shifts it -- it
-                            # read one higher than `report show` for every row.
-                            # Named distinctly so it cannot be passed to
-                            # `txn allocate`, which would allocate a different
-                            # expense than the caller was looking at. Correlate on
-                            # date + amount instead.
-                            "section_number": idx + 1,
-                            "index": None,
-                            "date": date,
-                            "type": exp_type,
-                            "amount": amount,
-                            "chartstring": chartstring,
-                            "raw_section": section[:200].strip() + "..." if len(section) > 200 else section.strip()
-                        })
+                allocations, clean_text = self._parse_print_allocations(full_text)
 
                 return {
                     "success": True,
@@ -4362,9 +4360,217 @@ class ConcurBrowserClient:
         return ReportSubmission(self, report_name, headless).run()
     # --- Private Helpers ---
 
+    # Concur shows draft reports as tiles on "Active Reports", but every other
+    # View (Last 90 Days, This Year, Last Year, ...) as a data grid whose rows
+    # are div[role=row].reports-grid__row. With tile selectors only,
+    # `report list --historical` returned [] and `report show --view` said "No
+    # report cards visible" on a page full of processed reports. Grid rows
+    # come last so a draft tile keeps priority over anything else.
+    REPORT_ENTRY_SELECTORS = (
+        ".report-tile",
+        ".report-card",
+        ".sapMCard",
+        ".sapMLIB",
+        ".cnqr-report-card",
+        ".reports-grid__row",
+    )
+    REPORT_GRID_VIEW_BUTTON = '[data-nuiexp="exp-btn-reports-list-view-report"]'
+
+    def _select_report_view(self, page: Any, view: str) -> None:
+        """Choose ``view`` in the Manage Expenses "View" dropdown.
+
+        The label must match one of the dropdown's options exactly (case and
+        spacing aside). An unknown name used to wait 30 s on a text locator and
+        fail with a Playwright timeout that named none of the real views, and a
+        missing dropdown silently left the Active view in place, so a caller
+        asking for last year's reports got this year's drafts instead.
+        """
+        view_selectors = [
+            lambda p: p.locator("#report-view-select"),
+            lambda p: p.get_by_role("combobox", name="View", exact=False),
+            lambda p: p.locator("select[id*='view']"),
+            lambda p: p.locator(".sapMSelect, [class*='select']").filter(has_text="Reports"),
+            lambda p: p.get_by_text("Active Reports", exact=True),
+            lambda p: p.locator("button:has-text('Active Reports')"),
+        ]
+        control = None
+        for idx, get_sel in enumerate(view_selectors):
+            try:
+                loc = get_sel(page).first
+                if loc.is_visible(timeout=2000):
+                    control = loc
+                    logger.info(f"Found View selector using strategy {idx + 1}.")
+                    break
+            except Exception:
+                continue
+        if control is None:
+            raise RuntimeError("Could not find the report View dropdown on the Manage Expenses page.")
+
+        def _norm(label: str) -> str:
+            return " ".join(label.split()).casefold()
+
+        is_select = control.evaluate("el => el.tagName.toLowerCase()") == "select"
+        if is_select:
+            labels = [t.strip() for t in control.evaluate("el => [...el.options].map(o => o.text)")]
+        else:
+            control.click()
+            options = page.get_by_role("option").filter(visible=True)
+            try:
+                options.first.wait_for(state="visible", timeout=5000)
+            except PlaywrightTimeoutError:
+                raise RuntimeError("The report View dropdown opened no options.") from None
+            labels = [t.strip() for t in options.all_inner_texts()]
+
+        match = next((label for label in labels if _norm(label) == _norm(view)), None)
+        if match is None:
+            if not is_select:
+                page.keyboard.press("Escape")
+            raise ValueError(f"Unknown report view '{view}'. Available views: {', '.join(labels)}")
+        if is_select:
+            control.select_option(label=match)
+        else:
+            page.get_by_role("option", name=match, exact=True).filter(visible=True).first.click()
+        logger.info(f"Selected report view: {match}")
+
+    def _open_report_entry(self, entry: Any) -> None:
+        """Open a report from its tile or grid row.
+
+        A grid row opens through its own View button; anything else is clicked
+        directly, as tiles always were.
+        """
+        view_button = entry.locator(self.REPORT_GRID_VIEW_BUTTON)
+        if view_button.count():
+            view_button.first.click()
+        else:
+            entry.click()
+
+    def _read_report_grid(self, page: Any) -> List[Dict[str, Any]]:
+        """Reports listed in the processed-report grid, in page order.
+
+        Columns are read by header name, not position, so a reordered or
+        extra column cannot shift status into the amount field.
+        """
+        rows = page.evaluate(
+            """() => {
+                const grid = document.querySelector('.reports-grid');
+                if (!grid) return [];
+                const heads = [...grid.querySelectorAll('[role=columnheader]')]
+                    .map(h => h.textContent.trim());
+                return [...grid.querySelectorAll('.reports-grid__row')].map(row => {
+                    const cells = [...row.querySelectorAll('[role=cell]')];
+                    const cols = {};
+                    cells.forEach((c, i) => { cols[heads[i] || String(i)] = c.textContent.trim(); });
+                    const first = cells[0];
+                    const nameEl = first && first.querySelector(
+                        '.sapcnqr-data-grid-list__cell-content > div > div');
+                    const small = first && first.querySelector('small');
+                    return {
+                        name: nameEl ? nameEl.textContent.trim() : (first ? first.textContent.trim() : ''),
+                        ref: small ? small.textContent.trim() : '',
+                        cols,
+                    };
+                });
+            }"""
+        )
+        reports = []
+        for i, row in enumerate(rows):
+            ref = row.get("ref") or ""
+            number = re.search(r"No:\s*([^\s/]+)", ref)
+            report_id = re.search(r"ID:\s*(\S+)", ref)
+            cols = row.get("cols") or {}
+            reports.append(
+                {
+                    "index": i,
+                    "name": row.get("name") or "",
+                    "purpose": "",
+                    "status": cols.get("Status", ""),
+                    "report_number": number.group(1) if number else "",
+                    "report_id": report_id.group(1) if report_id else "",
+                    "report_date": cols.get("Report Date", ""),
+                    "date_range": cols.get("Report Date Range", ""),
+                    "amount": cols.get("Amount", ""),
+                }
+            )
+        return reports
+
+    def _find_report_entry(self, page: Any, name: str) -> Any:
+        """Return the locator of the report named ``name``, or None.
+
+        Tries each selector with a substring match first, in priority order,
+        then a whitespace-insensitive match across all of them.
+        """
+        for selector in self.REPORT_ENTRY_SELECTORS:
+            loc = page.locator(selector).filter(has_text=name)
+            if loc.count() > 0:
+                logger.info(f"Found report card using selector '{selector}' and has_text.")
+                return loc.first
+        normalized_name = " ".join(name.split()).lower()
+        all_cards = page.locator(", ".join(self.REPORT_ENTRY_SELECTORS))
+        for i in range(all_cards.count()):
+            candidate = all_cards.nth(i)
+            text = " ".join((candidate.text_content() or "").split()).lower()
+            if normalized_name in text:
+                logger.info(f"Found report card using flexible text matching at index {i}.")
+                return candidate
+        return None
+
+    def _visible_report_names(self, page: Any) -> List[str]:
+        """First line of each report entry on the page, for error messages."""
+        names = []
+        try:
+            entries = page.locator(", ".join(self.REPORT_ENTRY_SELECTORS))
+            for i in range(entries.count()):
+                text = entries.nth(i).text_content()
+                if text:
+                    names.append(text.strip().split("\n")[0].strip())
+        except Exception:
+            pass
+        return names
+
+    @staticmethod
+    def _read_expense_row_cells(row: Any) -> Dict[str, Any]:
+        """Fields of an expense row read from its labelled grid cells.
+
+        Concur marks each cell with data-nuiexp (date-cell, expense-type-cell,
+        vendor-details-cell, approved-cell, receipts-cell). Returns only the
+        fields whose cells exist, so the text parser still covers other markup.
+        """
+        try:
+            found = row.evaluate(
+                """row => {
+                    const text = name => {
+                        const cell = row.querySelector(`[data-nuiexp="${name}"]`);
+                        return cell ? cell.textContent.trim() : null;
+                    };
+                    const out = {
+                        date: text('date-cell'),
+                        expense_type: text('expense-type-cell'),
+                        vendor: text('vendor-details-cell'),
+                        amount: text('approved-cell') || text('amount-cell'),
+                    };
+                    const receipts = row.querySelector('[data-nuiexp="receipts-cell"]');
+                    if (receipts) {
+                        const prefix = 'receipt-thumbnail-button-';
+                        const thumb = receipts.querySelector(`[data-nuiexp^="${prefix}"]`);
+                        out.has_receipt = Boolean(thumb);
+                        out.attached_receipt = thumb
+                            ? thumb.getAttribute('data-nuiexp').slice(prefix.length) : '';
+                    }
+                    return out;
+                }"""
+            )
+        except Exception as exc:
+            logger.debug(f"_read_expense_row_cells: {type(exc).__name__}")
+            return {}
+        fields: Dict[str, Any] = {}
+        for key, value in (found or {}).items():
+            if key in ("has_receipt", "attached_receipt") or value:
+                fields[key] = value
+        return fields
+
     def _named_report_cards(self, page, name):
         """Preserve selector priority so a containing list row is not a report card."""
-        selectors = (".report-tile", ".report-card", ".sapMCard", ".sapMLIB", ".cnqr-report-card")
+        selectors = self.REPORT_ENTRY_SELECTORS
         ready = page.locator(", ".join(selectors)).filter(has_text=name).filter(visible=True).first
         try:
             ready.wait_for(state="visible", timeout=15000)
@@ -4379,7 +4585,7 @@ class ConcurBrowserClient:
     def _open_report_by_name(self, page: Any, name: str, settle: bool = True) -> None:
         """Wait for the requested name, rather than the first loading placeholder."""
         card = self._named_report_cards(page, name).first
-        card.click()
+        self._open_report_entry(card)
         if settle:
             page.wait_for_timeout(3000)
         self._wait_for_report_view(page)
@@ -4493,18 +4699,11 @@ class ConcurBrowserClient:
                 self._wait_for_dashboard(page)
                 
                 # Locate and open the report
-                card_selectors = [".report-tile", ".report-card", ".sapMCard", ".sapMLIB", ".cnqr-report-card"]
-                card = None
-                for selector in card_selectors:
-                    loc = page.locator(selector).filter(has_text=report_name)
-                    if loc.count() > 0:
-                        card = loc.first
-                        break
-                
+                card = self._find_report_entry(page, report_name)
                 if not card:
                     raise FileNotFoundError(f"Could not find report '{report_name}'.")
-                    
-                card.click()
+
+                self._open_report_entry(card)
                 page.wait_for_timeout(3000)
                 self._wait_for_report_view(page)
                 self._dismiss_modals(page)

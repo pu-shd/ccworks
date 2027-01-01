@@ -118,7 +118,10 @@ case "$1" in
     test-browser-smoke)
         echo "=== Running Playwright Browser CRUD Smoke Tests ===" >&2
         ensure_venv
+        # Same two scripts as CI's browser-smoke-tests job. They are
+        # standalone scripts, so `test-local` (unittest discover) skips them.
         python3 tests/test_browser_smoke.py
+        python3 tests/test_transaction_fields_crud.py
         ;;
     test-reports-live)
         echo "=== Running Live Concur Reports Smoke Test ===" >&2
