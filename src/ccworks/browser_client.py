@@ -3359,9 +3359,11 @@ class ConcurBrowserClient:
                 amount_match = re.search(r'\$(\d{1,3}(?:,\d{3})*(?:\.\d{2}))', section)
                 amount = amount_match.group(0) if amount_match else "Unknown"
                 
-                # Extract chartstring (e.g., 25605-A0006)
-                # Pattern: 5 digits - 1 letter + 4 digits
-                chartstring_match = re.search(r'(\d{5}-[A-Z]\d{4})', section)
+                # Extract the chartstring: department-fund, plus the program
+                # segment when there is one (25605-A0006, 25604-A0005-FC121).
+                # The print view shows all three; matching only dept-fund
+                # reported 25604-A0005 for an expense on 25604-A0005-FC121.
+                chartstring_match = re.search(r'(\d{5}-[A-Z]\d{4}(?:-[A-Z0-9]{2,6}\b)?)', section)
                 chartstring = chartstring_match.group(1) if chartstring_match else "Unknown"
                 
                 # Guess the expense type (right after the date)
