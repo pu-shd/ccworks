@@ -153,9 +153,9 @@ merchant substring (first match wins, with `expense_type`, `business_purpose`,
 | Command | Purpose |
 | :--- | :--- |
 | `./ccworks setup` | Create `.venv` and install Chromium. |
-| `./ccworks test-local` | Mock unit tests in `.venv`. |
+| `./ccworks test-local` | Mock unit tests in `.venv`. Does not run the browser smoke scripts below; run both before pushing. |
 | `./ccworks test-docker` | Mock unit tests in Docker (no credentials). |
-| `./ccworks test-browser-smoke` | Browser tests against the local mock server. |
+| `./ccworks test-browser-smoke` | Browser smoke scripts against the local mock server (the same two CI's `browser-smoke-tests` job runs). |
 | `./ccworks test-reports-live` / `test-receipts-live` | Smoke tests against your real Concur account. |
 
 ```bash
