@@ -21,6 +21,9 @@ brew tap pu-orfe/tap && brew install ccworks          # macOS
 The first browser command offers to download Playwright Chromium (~180 MB).
 Session state is stored in `~/Library/Application Support/ccworks` (macOS) or
 `$XDG_STATE_HOME/ccworks` (Linux); override with `CCWORKS_STATE_DIR`.
+`CCWORKS_LOGIN_TIMEOUT_SECONDS` (default `900`) limits how long `session login`
+waits for sign-in when no terminal is attached; a value that is not a positive
+number is rejected before the browser opens.
 
 From source:
 
@@ -35,6 +38,7 @@ API mode reads OAuth credentials from `.env`; copy `.env.example` to start.
 
 ```bash
 ccworks session login     # headed Chromium: complete SSO/MFA, then press ENTER
+                          # (no terminal attached: it detects the sign-in itself)
 ccworks session status    # is the saved session still valid?
 ```
 
@@ -55,7 +59,7 @@ version is too old: check `ccworks -V` and run `brew upgrade ccworks`.
 
 | Group | Command | Notes |
 | :--- | :--- | :--- |
-| **report** | `report list [--historical] [--view F]` | List draft or historical reports. |
+| **report** | `report list [--historical] [--view F]` | List draft or historical reports. Views: `Active Reports`, `Sent for Payment (90 Days)`, `Last 90 Days` (default), `This Year`, `Last Year`. |
 | | `report show NAME [--deep] [--view F]` | Line items. `--deep` opens each transaction (slow, complete). |
 | | `report create [--name N] [--purpose P] [--comment C] [--headed]` | Create a draft. |
 | | `report update NAME [--name --purpose --comment --justification]` | Update header fields. |

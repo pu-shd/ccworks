@@ -38,19 +38,29 @@ stdout; use `--output text` when the user wants prose rather than data:
 ccworks report list --historical --view "Last 90 Days" 2>/dev/null | jq '.'
 ```
 
-## Session first — you cannot log in yourself
+## Session first — a human signs in, ccworks notices
 
 Run `ccworks session status` before any Concur operation.
 
-`session login` opens a **headed browser for manual SSO** and needs a human. On
-an expired session the CLI offers interactive re-login *only if stdin is a TTY* —
-under agent Bash it is not, so it prints `[SESSION EXPIRED]` to stderr and exits
-`1`.
+`session login` opens a **headed browser for manual SSO** and needs a human to
+sign in. On an expired session other commands offer interactive re-login *only
+if stdin is a TTY* — under agent Bash it is not, so they print
+`[SESSION EXPIRED]` to stderr and exit `1`. Do not retry them.
 
-Do not retry and do not script around it. Ask the user:
+With no terminal attached (agent Bash, or `!` in Claude Code), `session login`
+does not wait for ENTER: it watches the browser and continues by itself once the
+Concur home page has loaded with a live session, then verifies it headlessly.
+Start it yourself as a **background** command and tell the user:
 
-> Your Concur session expired. Run `! ./ccworks session login` and complete the
-> SSO prompt, then I'll re-run the command.
+> A Concur sign-in window is open. Sign in and finish MFA there; ccworks will
+> save the session by itself once the Concur home page loads.
+
+Wait for the command to exit rather than polling. It gives up after
+`CCWORKS_LOGIN_TIMEOUT_SECONDS` (default 900) or when the window is closed.
+While it runs, every other ccworks command, including a second
+`session login`, reports `ccworks is busy`: that is the login holding the lock,
+not a fault. In a real terminal the old flow is unchanged: sign in, then press
+ENTER.
 
 Session state is `$CCWORKS_STATE_DIR/concur_session.json`, defaulting to
 `~/Library/Application Support/ccworks` (macOS) or `$XDG_STATE_HOME/ccworks`
@@ -156,6 +166,21 @@ Two more write rules for `apply-json`:
 when row summaries are insufficient. `--view` is valid only with `--historical`
 — passing it to a draft listing is a usage error, not a silent no-op.
 
+**Views** are Concur's own labels, matched exactly (case aside): `Active
+Reports`, `Sent for Payment (90 Days)`, `Last 90 Days`, `This Year`, `Last
+Year`. `Date Range` needs dates ccworks cannot enter. Any other name fails at
+once and the error lists the real views; there is no `All Reports`. Every view
+but Active Reports is a grid of processed reports, and `report list --historical`
+returns each one's `status`, `report_number`, `report_date`, `date_range` and
+`amount`. To look back a year on 1 January, use `Last Year`; `This Year` is
+empty.
+
+Processed reports are read-only: `report show --deep` cannot open their rows,
+so every row lands in `deep_scan_failures`. The row summary still carries date,
+type, vendor and amount in `raw_text`. For business purposes and chartstrings
+of a past report, use `txn allocations NAME --view V`; each `raw_section` is the
+print view's text for that expense.
+
 **txn** — `update NAME IDX... [--type --purpose --comment --justification]`,
 `allocations NAME [--view F]`, `allocate NAME IDX --dept D --fund F [--prog P]`,
 `unallocate NAME IDX`, `attach-receipt NAME --merchant M --file PATH`
@@ -171,10 +196,9 @@ expense that has none is a reported no-op, not an error.
 
 `txn allocations` lists chartstrings for the whole report from the print view.
 Its `index` is deliberately `null` and its `section_number` is **not** the
-shared row index — correlate on date + amount instead. Its chartstring column
-shows only `dept-fund`; the program segment is written and verified but not
-displayed there, so confirm a program by the `verified` array `txn allocate`
-returns.
+shared row index — correlate on date + amount instead. Its `chartstring` is
+`dept-fund`, plus `-program` when the expense has one (`25604-A0005-FC121`).
+Only the first allocation of a split expense is reported.
 
 Editing any field on an **allocated** expense makes Concur ask "Update Other
 Items?" before it will commit. ccworks answers "Do Not Update", saving the

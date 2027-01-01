@@ -53,8 +53,10 @@ Read [commands.md](references/commands.md) for supported commands and payloads.
   Ask only if the available evidence leaves multiple plausible targets.
 - For a developer CLI session, check saved-session validity and use
   `ccworks session login --browser chromium` for recovery. Have the user complete
-  SSO and MFA, then press Enter in the same process once the expense dashboard
-  appears. Safari is experimental and requires an explicit choice.
+  SSO and MFA in the window it opens. From a terminal they press Enter once the
+  expense dashboard appears; with no terminal attached (an agent's shell) the
+  command detects the signed-in dashboard itself, so start it in the background
+  and wait for it to exit. Safari is experimental and requires an explicit choice.
 - Capture the report with `--deep`. Check `extraction.complete` and
   `deep_scan_failures`; withheld or unreadable rows require another read, not
   empty-field writes. Indices are 1-based and positional: refresh the mapping
