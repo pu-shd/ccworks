@@ -77,7 +77,8 @@ payloads in private local storage outside the repository.
 - Apply receipt, type and justification changes before allocations. If the type
   is Undefined, include its full valid option text with the text/receipt update.
   Use the user's exact justification for both Business Purpose and Comment when
-  requested. Do not infer chartstring codes from a previous month's report.
+  requested. Do not infer chartstring codes from a previous month's report
+  unless otherwise directed.
 - Use guarded `report apply-json` payloads for mixed updates. Include current
   index, vendor and amount. Omit untouched keys; empty strings clear text, and
   `allocation: {}` or `null` clears allocations. This command has no dry-run;
