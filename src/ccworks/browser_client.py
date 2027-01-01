@@ -63,6 +63,31 @@ def verify_dashboard_session(page: Any, base_url: str) -> None:
         require_authenticated_page()
 
 
+LOGIN_TIMEOUT_ENV = "CCWORKS_LOGIN_TIMEOUT_SECONDS"
+DEFAULT_LOGIN_TIMEOUT_SECONDS = 900
+
+
+def login_timeout_seconds() -> float:
+    """How long `session login` waits for sign-in when no terminal is attached."""
+    raw = os.environ.get(LOGIN_TIMEOUT_ENV)
+    if raw is None or raw.strip() == "":
+        return float(DEFAULT_LOGIN_TIMEOUT_SECONDS)
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{LOGIN_TIMEOUT_ENV} must be a number of seconds, got {raw!r}") from None
+    if not value > 0 or value == float("inf"):
+        raise ValueError(f"{LOGIN_TIMEOUT_ENV} must be a positive number of seconds, got {raw!r}")
+    return value
+
+
+def _stdin_is_interactive() -> bool:
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
 class ConcurBrowserClient:
     """Browser automation client for SAP Concur using Playwright."""
 
@@ -1267,17 +1292,86 @@ class ConcurBrowserClient:
 
         return True
 
+    def _signed_in(self, page: Any, context: Any) -> bool:
+        """True once the browser shows Concur itself with a live Concur JWT.
+
+        Both halves matter: the SSO and MFA pages are on other hosts, and
+        Concur serves its own pages a moment before the JWT cookie lands.
+        Only cookie metadata is read, never values.
+        """
+        current = urlsplit(page.url)
+        if current.hostname != urlsplit(self.base_url).hostname:
+            return False
+        if "login" in current.path.lower() or "signin" in current.path.lower():
+            return False
+        now = time.time()
+        for cookie in context.cookies():
+            if cookie.get("name") == "JWT" and "concursolutions" in (cookie.get("domain") or ""):
+                expires = cookie.get("expires") or -1
+                return expires <= 0 or expires > now
+        return False
+
+    def _wait_for_signed_in(
+        self,
+        page: Any,
+        context: Any,
+        timeout: float,
+        poll: float = 2.0,
+        settle: float = 3.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> bool:
+        """Wait, without reading stdin, until the user has signed in.
+
+        `session login` used to require ENTER on stdin. With no terminal
+        attached (an agent's shell, `! ccworks session login` in Claude Code, a
+        CI job) readline() returned EOF at once, so the browser closed before
+        anyone could sign in. Poll the browser instead; returns False on
+        timeout or if the window is closed.
+        """
+        sys.stderr.write(
+            "\nNo terminal is attached, so ccworks will continue by itself once "
+            "the Concur home page has loaded in the browser window.\n"
+            f"Sign in and complete MFA there (waiting up to {timeout / 60:.0f} min; "
+            f"set {LOGIN_TIMEOUT_ENV} to change this).\n"
+        )
+        sys.stderr.flush()
+        deadline = clock() + timeout
+        try:
+            while True:
+                if self._signed_in(page, context):
+                    page.wait_for_timeout(settle * 1000)
+                    sys.stderr.write("Concur sign-in detected; saving the session.\n")
+                    return True
+                if clock() >= deadline:
+                    sys.stderr.write("Timed out waiting for Concur sign-in.\n")
+                    return False
+                page.wait_for_timeout(poll * 1000)
+        except Exception as exc:
+            logger.debug(f"_wait_for_signed_in stopped: {type(exc).__name__}")
+            sys.stderr.write("The login browser closed before Concur sign-in finished.\n")
+            return False
+
     def run_headed_login(self, confirm: Optional[Callable[[], bool]] = None) -> None:
-        """Capture an isolated candidate session after the user confirms sign-in."""
+        """Capture an isolated candidate session after the user confirms sign-in.
+
+        Without ``confirm``, a terminal user presses ENTER as before; with no
+        terminal, sign-in is detected in the browser instead.
+        """
         from ccworks.safari_login import LoginCancelled, _require_auth_state
 
+        # Validate the timeout before a browser window opens.
+        detect_timeout = None if confirm is not None or _stdin_is_interactive() else login_timeout_seconds()
         with self._driver() as p:
             browser = self.browser_launch.launch(p.chromium, headless=False)
             try:
                 context = browser.new_context(viewport={"width": 1280, "height": 800})
                 page = context.new_page()
                 page.goto(self.base_url, timeout=30000)
-                if not (confirm or self._confirm_terminal_login)():
+                if confirm is None and detect_timeout is not None:
+                    confirmed = self._wait_for_signed_in(page, context, detect_timeout)
+                else:
+                    confirmed = (confirm or self._confirm_terminal_login)()
+                if not confirmed:
                     raise LoginCancelled("Login cancelled")
                 state = context.storage_state()
                 _require_auth_state(state, self.base_url)
