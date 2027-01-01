@@ -96,9 +96,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <label for="report-view-select" style="font-weight:bold;">View: </label>
         <!-- The View select dropdown to filter Reports -->
         <select id="report-view-select" style="width: 200px; padding: 5px;" onchange="changeReportView(this.value)">
+            <!-- The labels live Concur offers. Only "Active Reports" shows tiles;
+                 every other view shows the processed-report grid. -->
             <option value="Active Reports">Active Reports</option>
+            <option value="Sent for Payment (90 Days)">Sent for Payment (90 Days)</option>
             <option value="Last 90 Days">Last 90 Days</option>
-            <option value="All Reports">All Reports</option>
+            <option value="This Year">This Year</option>
+            <option value="Last Year">Last Year</option>
         </select>
     </div>
 
@@ -279,8 +283,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             container.innerHTML = '';
             
             let list = [...reportsData];
-            if (currentReportView === "Last 90 Days" || currentReportView === "All Reports") {
-                list = list.concat(historicalReports);
+            if (currentReportView !== "Active Reports") {
+                renderReportGrid(container, list.concat(historicalReports));
+                return;
             }
 
             if (list.length === 0) {
@@ -318,6 +323,38 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                 }
                 container.appendChild(card);
             });
+        }
+
+        // Live Concur renders every non-Active view as a data grid, not tiles:
+        // div[role=row].reports-grid__row rows whose last cell holds a View
+        // button. Mirrors that markup so the history paths are exercised.
+        function renderReportGrid(container, list) {
+            const heads = ["Report Name", "Status", "Report Date", "Report Date Range", "Amount", "Requested", "Due Employee", "Actions"];
+            const grid = document.createElement('div');
+            grid.className = 'sapcnqr-data-grid-list reports-grid';
+            grid.setAttribute('role', 'table');
+            grid.innerHTML = '<div class="sapcnqr-data-grid-list__row" role="row">' +
+                heads.map(h => `<div class="sapcnqr-data-grid-list__cell sapcnqr-data-grid-list__cell--header" role="columnheader"><button type="button">${h}</button></div>`).join('') +
+                '</div>';
+            const body = document.createElement('div');
+            body.setAttribute('role', 'rowgroup');
+            list.forEach((r) => {
+                const key = r.id || r.name;
+                const row = document.createElement('div');
+                row.className = 'sapcnqr-data-grid-list__row reports-grid__row';
+                row.setAttribute('role', 'row');
+                const cell = (v) => `<div class="sapcnqr-data-grid-list__cell" role="cell"><div class="sapcnqr-data-grid-list__cell-content">${v}</div></div>`;
+                row.innerHTML =
+                    cell(`<div><div>${r.name}</div><small>No: ${key} / ID: ${key}</small></div>`) +
+                    cell(r.id ? 'Extracted for Payment' : (r.status || 'Not Submitted')) +
+                    cell('01/01/2026') + cell('01/01/2026 - 01/31/2026') +
+                    cell('$0.00') + cell('$0.00') + cell('$0.00') +
+                    cell('<button data-nuiexp="exp-btn-reports-list-view-report" aria-label="View" type="button"></button>');
+                row.querySelector('[data-nuiexp="exp-btn-reports-list-view-report"]').onclick = () => showReportDetails(r);
+                body.appendChild(row);
+            });
+            grid.appendChild(body);
+            container.appendChild(grid);
         }
 
         function renderReceipts(receipts) {

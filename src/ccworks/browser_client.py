@@ -1170,6 +1170,7 @@ class ConcurBrowserClient:
             ".report-tile",
             ".cnqr-report-card",
             ".sapMCard",
+            ".reports-grid__row",
         ]
         combined_str = ", ".join(combined_selectors)
 
@@ -1565,9 +1566,16 @@ class ConcurBrowserClient:
                         logger.info(f"Found report cards using selector '{selector}'.")
                         break
 
+                if not cards and page.locator(".reports-grid__row").count() > 0:
+                    # Processed-report views (Last 90 Days, This Year, ...)
+                    # render a data grid, not tiles.
+                    reports = self._read_report_grid(page)
+                    logger.info(f"Discovered {len(reports)} report row(s) in the report grid.")
+                    return reports
+
                 if not cards:
                     cards = page.locator(".sapMListUl .sapMLIB")
-                
+
                 count = cards.count()
                 logger.info(f"Discovered {count} report item(s) on page.")
 
@@ -1798,7 +1806,7 @@ class ConcurBrowserClient:
                 if not card:
                     raise FileNotFoundError(f"Could not find report '{report_name}'.")
 
-                card.click()
+                self._open_report_entry(card)
                 page.wait_for_timeout(3000)
                 self._wait_for_report_view(page)
                 self._take_screenshot(page, "update_transaction_report_opened")
@@ -2753,7 +2761,7 @@ class ConcurBrowserClient:
                         err_msg += " (Checked in default view)"
                     raise FileNotFoundError(err_msg)
 
-                card.click()
+                self._open_report_entry(card)
                 page.wait_for_timeout(3000)
                 self._wait_for_report_view(page)
                 self._dismiss_modals(page)
@@ -3406,7 +3414,7 @@ class ConcurBrowserClient:
                     self._take_screenshot(page, "allocations_report_not_found")
                     raise FileNotFoundError(f"Could not find report '{report_name}'.")
 
-                card.click()
+                self._open_report_entry(card)
                 page.wait_for_timeout(3000)
                 self._wait_for_report_view(page)
                 self._take_screenshot(page, "allocations_report_opened")
@@ -4206,53 +4214,138 @@ class ConcurBrowserClient:
         return ReportSubmission(self, report_name, headless).run()
     # --- Private Helpers ---
 
+    # Concur shows draft reports as tiles on "Active Reports", but every other
+    # View (Last 90 Days, This Year, Last Year, ...) as a data grid whose rows
+    # are div[role=row].reports-grid__row. With tile selectors only,
+    # `report list --historical` returned [] and `report show --view` said "No
+    # report cards visible" on a page full of processed reports. Grid rows
+    # come last so a draft tile keeps priority over anything else.
     REPORT_ENTRY_SELECTORS = (
         ".report-tile",
         ".report-card",
         ".sapMCard",
         ".sapMLIB",
         ".cnqr-report-card",
+        ".reports-grid__row",
     )
+    REPORT_GRID_VIEW_BUTTON = '[data-nuiexp="exp-btn-reports-list-view-report"]'
 
     def _select_report_view(self, page: Any, view: str) -> None:
         """Choose ``view`` in the Manage Expenses "View" dropdown.
 
-        list_reports, get_report_details and get_report_allocations each had
-        their own copy of this; they now share it so a fix lands everywhere.
+        The label must match one of the dropdown's options exactly (case and
+        spacing aside). An unknown name used to wait 30 s on a text locator and
+        fail with a Playwright timeout that named none of the real views, and a
+        missing dropdown silently left the Active view in place, so a caller
+        asking for last year's reports got this year's drafts instead.
         """
         view_selectors = [
             lambda p: p.locator("#report-view-select"),
             lambda p: p.get_by_role("combobox", name="View", exact=False),
             lambda p: p.locator("select[id*='view']"),
-            lambda p: p.locator(".sapMSelect, [class*='select']").filter(has_text="Reports").first,
+            lambda p: p.locator(".sapMSelect, [class*='select']").filter(has_text="Reports"),
             lambda p: p.get_by_text("Active Reports", exact=True),
             lambda p: p.locator("button:has-text('Active Reports')"),
         ]
-        view_btn = None
+        control = None
         for idx, get_sel in enumerate(view_selectors):
             try:
-                loc = get_sel(page)
+                loc = get_sel(page).first
                 if loc.is_visible(timeout=2000):
-                    view_btn = loc
+                    control = loc
                     logger.info(f"Found View selector using strategy {idx + 1}.")
                     break
             except Exception:
                 continue
-        if not view_btn:
-            return
-        tag_name = view_btn.evaluate("el => el.tagName.toLowerCase()")
-        if tag_name == "select":
-            view_btn.select_option(label=view)
+        if control is None:
+            raise RuntimeError("Could not find the report View dropdown on the Manage Expenses page.")
+
+        def _norm(label: str) -> str:
+            return " ".join(label.split()).casefold()
+
+        is_select = control.evaluate("el => el.tagName.toLowerCase()") == "select"
+        if is_select:
+            labels = [t.strip() for t in control.evaluate("el => [...el.options].map(o => o.text)")]
         else:
-            view_btn.click()
-            page.wait_for_timeout(1000)
-            option = page.get_by_role("option", name=view, exact=False)
-            if not option.is_visible(timeout=1000):
-                option = page.locator(f".sapMSelectListItem:has-text('{view}')")
-            if not option.is_visible(timeout=1000):
-                option = page.locator(f"text={view}").last
-            option.click()
-        logger.info(f"Successfully selected filter view: {view}")
+            control.click()
+            options = page.get_by_role("option").filter(visible=True)
+            try:
+                options.first.wait_for(state="visible", timeout=5000)
+            except PlaywrightTimeoutError:
+                raise RuntimeError("The report View dropdown opened no options.") from None
+            labels = [t.strip() for t in options.all_inner_texts()]
+
+        match = next((label for label in labels if _norm(label) == _norm(view)), None)
+        if match is None:
+            if not is_select:
+                page.keyboard.press("Escape")
+            raise ValueError(f"Unknown report view '{view}'. Available views: {', '.join(labels)}")
+        if is_select:
+            control.select_option(label=match)
+        else:
+            page.get_by_role("option", name=match, exact=True).filter(visible=True).first.click()
+        logger.info(f"Selected report view: {match}")
+
+    def _open_report_entry(self, entry: Any) -> None:
+        """Open a report from its tile or grid row.
+
+        A grid row opens through its own View button; anything else is clicked
+        directly, as tiles always were.
+        """
+        view_button = entry.locator(self.REPORT_GRID_VIEW_BUTTON)
+        if view_button.count():
+            view_button.first.click()
+        else:
+            entry.click()
+
+    def _read_report_grid(self, page: Any) -> List[Dict[str, Any]]:
+        """Reports listed in the processed-report grid, in page order.
+
+        Columns are read by header name, not position, so a reordered or
+        extra column cannot shift status into the amount field.
+        """
+        rows = page.evaluate(
+            """() => {
+                const grid = document.querySelector('.reports-grid');
+                if (!grid) return [];
+                const heads = [...grid.querySelectorAll('[role=columnheader]')]
+                    .map(h => h.textContent.trim());
+                return [...grid.querySelectorAll('.reports-grid__row')].map(row => {
+                    const cells = [...row.querySelectorAll('[role=cell]')];
+                    const cols = {};
+                    cells.forEach((c, i) => { cols[heads[i] || String(i)] = c.textContent.trim(); });
+                    const first = cells[0];
+                    const nameEl = first && first.querySelector(
+                        '.sapcnqr-data-grid-list__cell-content > div > div');
+                    const small = first && first.querySelector('small');
+                    return {
+                        name: nameEl ? nameEl.textContent.trim() : (first ? first.textContent.trim() : ''),
+                        ref: small ? small.textContent.trim() : '',
+                        cols,
+                    };
+                });
+            }"""
+        )
+        reports = []
+        for i, row in enumerate(rows):
+            ref = row.get("ref") or ""
+            number = re.search(r"No:\s*([^\s/]+)", ref)
+            report_id = re.search(r"ID:\s*(\S+)", ref)
+            cols = row.get("cols") or {}
+            reports.append(
+                {
+                    "index": i,
+                    "name": row.get("name") or "",
+                    "purpose": "",
+                    "status": cols.get("Status", ""),
+                    "report_number": number.group(1) if number else "",
+                    "report_id": report_id.group(1) if report_id else "",
+                    "report_date": cols.get("Report Date", ""),
+                    "date_range": cols.get("Report Date Range", ""),
+                    "amount": cols.get("Amount", ""),
+                }
+            )
+        return reports
 
     def _find_report_entry(self, page: Any, name: str) -> Any:
         """Return the locator of the report named ``name``, or None.
@@ -4305,7 +4398,7 @@ class ConcurBrowserClient:
     def _open_report_by_name(self, page: Any, name: str, settle: bool = True) -> None:
         """Wait for the requested name, rather than the first loading placeholder."""
         card = self._named_report_cards(page, name).first
-        card.click()
+        self._open_report_entry(card)
         if settle:
             page.wait_for_timeout(3000)
         self._wait_for_report_view(page)
@@ -4423,7 +4516,7 @@ class ConcurBrowserClient:
                 if not card:
                     raise FileNotFoundError(f"Could not find report '{report_name}'.")
 
-                card.click()
+                self._open_report_entry(card)
                 page.wait_for_timeout(3000)
                 self._wait_for_report_view(page)
                 self._dismiss_modals(page)
