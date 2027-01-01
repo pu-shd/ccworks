@@ -26,7 +26,7 @@ Do not search PATH as an installer fallback, or download or upgrade anything.
 For desktop, run the helper with arguments `desktop` and `check` before the
 first Concur operation and after sign-in recovery. Parse its JSON even when
 it exits nonzero. Require protocol `1` and helper version in the range
-`>=0.8.0,<1.0.0`. Interpret browser status first and then sign-in:
+`>=0.9.0,<1.0.0`. Interpret browser status first and then sign-in:
 
 | Condition | What to tell the user |
 | --- | --- |

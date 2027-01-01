@@ -38,6 +38,40 @@ class TestCCWorksSkill(unittest.TestCase):
         )
         self.assertIn("Windows or macOS", manifest["description"])
 
+    def test_plugin_helper_range_matches_the_helper_and_the_pilot_doc(self):
+        """The plugin, the helper it requires, and the documented range must agree.
+
+        Plugin 0.2.0 accepted helpers from 0.8.0 while its instructions came to
+        describe 0.9.0 behaviour, so an agent would have run a terminal-less
+        login that a 0.8.x helper cancels. Pin the three together.
+        """
+
+        def parse(version):
+            return tuple(int(part) for part in version.split("."))
+
+        text = " ".join((SKILL / "SKILL.md").read_text().split())
+        match = re.search(
+            r"Require protocol `1` and helper version in the range "
+            r"`>=(\d+\.\d+\.\d+),<(\d+\.\d+\.\d+)`",
+            text,
+        )
+        self.assertIsNotNone(match, "SKILL.md must state the helper version range")
+        floor, ceiling = match.group(1), match.group(2)
+
+        pyproject = (ROOT / "pyproject.toml").read_text()
+        helper = re.search(r'^version = "([^"]+)"', pyproject, re.M).group(1)
+        self.assertLessEqual(parse(floor), parse(helper))
+        self.assertLess(parse(helper), parse(ceiling))
+
+        plugin = json.loads((PLUGIN / "plugin.json").read_text())["version"]
+        series = ".".join(plugin.split(".")[:2])
+        pilot = " ".join((ROOT / "docs/desktop-pilot.md").read_text().split())
+        self.assertIn(
+            f"Plugin {series}.x accepts helper protocol 1 and versions in the range "
+            f"`>={floor},<{ceiling}`",
+            pilot,
+        )
+
     def test_discovery_and_ui_metadata_are_valid(self):
         text = (SKILL / "SKILL.md").read_text()
         _, frontmatter, body = text.split("---", 2)
