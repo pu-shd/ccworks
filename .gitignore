@@ -21,6 +21,8 @@ node_modules/
 # Session token storage (cookies and local storage state)
 concur_session.json
 concur_session_mock.json
+# Session-file locks (session_state.session_lock) that test runs leave behind
+*.json.lock
 .login-*/
 .session-*.json
 .ccworks-state/
