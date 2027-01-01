@@ -407,6 +407,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
         // Details Panel Functions
         function showReportDetails(r) {
+            // Live Concur navigates to the report, unmounting the list. Hiding
+            // the list is not enough: the history grid's rows carry dates and
+            // amounts, so the expense-row reader would count them as expenses.
+            document.getElementById('reports-container').innerHTML = '';
             document.getElementById('detail-header-title').innerText = r.name;
             document.getElementById('detail-report-id').innerText = r.id || "REP-DRAFT-8899";
             document.getElementById('detail-purpose').innerText = r.purpose || "N/A";
@@ -1260,6 +1264,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         function closeReportDetails() {
             document.getElementById('report-details-panel').style.display = 'none';
             document.getElementById('reports-container').style.display = 'block';
+            renderReports();
         }
 
         // Transaction Details
