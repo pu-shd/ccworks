@@ -115,6 +115,14 @@ draft. Prefer it, show the user the result, then ask before submitting.
   Re-run `report show` before acting on numbers from an earlier capture; do not
   reuse indices from a JSON file written by ccworks before 0.3.0.
 
+## Receipts in a capture
+
+Each row of `report show` carries `has_receipt` and `attached_receipt` (the
+attached file's name, `""` when none) when Concur's grid shows a receipt
+column. Use them to confirm attachments after `apply-json` instead of trusting
+its "saved" result alone. They are read-only output: `apply-json` ignores them,
+and only `receipt_file_path` / `receipt_file` upload a file.
+
 ## Check `extraction` before trusting a capture
 
 `report show` returns an `extraction` block; `"success": true` alone does not
@@ -176,8 +184,8 @@ returns each one's `status`, `report_number`, `report_date`, `date_range` and
 empty.
 
 Processed reports are read-only: `report show --deep` cannot open their rows,
-so every row lands in `deep_scan_failures`. The row summary still carries date,
-type, vendor and amount in `raw_text`. For business purposes and chartstrings
+so every row lands in `deep_scan_failures`. The row summary still has date,
+type, vendor and amount. For business purposes and chartstrings
 of a past report, use `txn allocations NAME --view V`; each `raw_section` is the
 print view's text for that expense.
 

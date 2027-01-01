@@ -60,7 +60,7 @@ version is too old: check `ccworks -V` and run `brew upgrade ccworks`.
 | Group | Command | Notes |
 | :--- | :--- | :--- |
 | **report** | `report list [--historical] [--view F]` | List draft or historical reports. Views: `Active Reports`, `Sent for Payment (90 Days)`, `Last 90 Days` (default), `This Year`, `Last Year`. |
-| | `report show NAME [--deep] [--view F]` | Line items. `--deep` opens each transaction (slow, complete). |
+| | `report show NAME [--deep] [--view F]` | Line items, with `has_receipt` / `attached_receipt`. `--deep` opens each transaction (slow, complete; not possible on processed reports). |
 | | `report create [--name N] [--purpose P] [--comment C] [--headed]` | Create a draft. |
 | | `report update NAME [--name --purpose --comment --justification]` | Update header fields. |
 | | `report reconcile NAME [--rules PATH] [--submit]` | Apply merchant rules; review-only unless `--submit`. |

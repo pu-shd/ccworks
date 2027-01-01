@@ -105,7 +105,9 @@ If readback cannot establish the outcome, report it as unknown and stop writes.
 
 Use a new CLI invocation for final deep inspection and allocation readback.
 Verify requested text/type, receipt association and the full intended allocation
-including its percentage and preserved components. Do not treat a closed dialog
+including its percentage and preserved components. `report show` rows report
+`has_receipt` and `attached_receipt` (the attached file name); `txn allocations`
+reports dept-fund-program chartstrings. Do not treat a closed dialog
 or a successful click as persisted state.
 
 ## Submit within the user's approval
